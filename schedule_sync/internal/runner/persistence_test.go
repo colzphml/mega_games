@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -100,6 +101,100 @@ func TestSameStageRequestSurvivesLateWeekImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkCount(t, pool, "neon_schedule_outbox", 1)
+}
+
+func TestWildCardRequestWaitsForCompleteImport(t *testing.T) {
+	ctx := t.Context()
+	pool, database := testStore(t)
+	api := testAPI()
+	api.meta.Stage, api.meta.Week = 1, 17
+	writer := &testWriter{}
+	runner := New(database, api, nil, writer, time.Hour, 0, zerolog.Nop())
+	now := time.Now()
+	const title = "MEGA has advanced to Post Season Wild Card"
+	message := kafka.Message{
+		Key: []byte(testSnowflake(now)), Time: now,
+		Value: []byte(`{"season":"postseason","week":0,"title":"` + title + `"}`),
+	}
+	if err := runner.accept(ctx, message); err != nil {
+		t.Fatal(err)
+	}
+
+	checkStatus := func(want string) {
+		t.Helper()
+		var got string
+		err := pool.QueryRow(ctx, `SELECT status FROM neon_schedule_requests WHERE source_id = $1`, string(message.Key)).Scan(&got)
+		if err != nil || got != want {
+			t.Fatalf("Wild Card request status = %q, want %q, error = %v", got, want, err)
+		}
+	}
+	checkPending := func() {
+		t.Helper()
+		if err := runner.processRequest(ctx); err != nil {
+			t.Fatal(err)
+		}
+		checkStatus("pending")
+		checkCount(t, pool, "neon_schedule_outbox", 0)
+		if err := runner.publish(ctx); !errors.Is(err, errNothingDue) {
+			t.Fatalf("publish before the Wild Card import completed: %v", err)
+		}
+		if len(writer.writes) != 0 {
+			t.Fatalf("published %d events before the Wild Card import completed", len(writer.writes))
+		}
+	}
+	checkPending()
+
+	api.meta.Stage, api.meta.Week = 2, 1
+	// The normalized season omits the partial round, and the week endpoint reports it as incomplete.
+	api.week, api.weekError = nil, neon.ErrIncomplete
+	checkPending()
+
+	target := schedule.Target{League: "MEGA", SeasonIndex: 1, Stage: "postseason", WeekIndex: 18}
+	games := []schedule.Game{
+		{GameID: 321, Away: "Chargers", Home: "Texans"},
+		{GameID: 322, Away: "Steelers", Home: "Ravens"},
+		{GameID: 323, Away: "Broncos", Home: "Bills"},
+		{GameID: 324, Away: "Packers", Home: "Eagles"},
+		{GameID: 325, Away: "Commanders", Home: "Buccaneers"},
+		{GameID: 326, Away: "Vikings", Home: "Rams"},
+	}
+	api.season.Weeks = append(api.season.Weeks, neon.Week{Stage: "postseason", WeekIndex: 18, Games: games})
+	api.week, api.weekError = games, nil
+	if err := runner.processRequest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	checkStatus("confirmed")
+	checkCount(t, pool, "neon_schedule_snapshots", 1)
+	checkCount(t, pool, "neon_schedule_outbox", 1)
+	var payload []byte
+	if err := pool.QueryRow(ctx, `SELECT payload FROM neon_schedule_outbox WHERE source_id = $1`, string(message.Key)).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.publish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(writer.writes) != 1 || !bytes.Equal(writer.writes[0].Key, message.Key) || !bytes.Equal(writer.writes[0].Value, payload) {
+		t.Fatalf("published events differ from the stored Wild Card confirmation: %v", writer.writes)
+	}
+	confirmed, err := schedule.DecodeConfirmed(message.Key, payload)
+	if err != nil || confirmed.Title != title || confirmed.Target != target || !slices.Equal(confirmed.Games, games) {
+		t.Fatalf("confirmed schedule = %+v, error = %v", confirmed, err)
+	}
+
+	if err := runner.accept(ctx, message); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.processRequest(ctx); !errors.Is(err, errNothingDue) {
+		t.Fatalf("process duplicate Wild Card request: %v", err)
+	}
+	if err := runner.publish(ctx); !errors.Is(err, errNothingDue) {
+		t.Fatalf("publish duplicate Wild Card confirmation: %v", err)
+	}
+	checkCount(t, pool, "neon_schedule_requests", 1)
+	checkCount(t, pool, "neon_schedule_outbox", 1)
+	if len(writer.writes) != 1 {
+		t.Fatalf("total published confirmations = %d, want 1", len(writer.writes))
+	}
 }
 
 func TestStoredConfirmationResumesAfterRestart(t *testing.T) {
@@ -240,6 +335,7 @@ type fakeNeon struct {
 	season        neon.Season
 	updatedSeason neon.Season
 	week          []schedule.Game
+	weekError     error
 	seasonError   error
 	seasonReads   int
 }
@@ -270,7 +366,7 @@ func (f *fakeNeon) Season(context.Context, int) (neon.Season, error) {
 }
 
 func (f *fakeNeon) Week(context.Context, schedule.Target) ([]schedule.Game, error) {
-	return f.week, nil
+	return f.week, f.weekError
 }
 
 type testWriter struct {

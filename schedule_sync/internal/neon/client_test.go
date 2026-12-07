@@ -122,6 +122,68 @@ func TestHistoricalSeasonWithoutPreseasonKeepsPlayoffs(t *testing.T) {
 	}
 }
 
+func TestSeasonKeepsWildCardWhileDivisionalRoundIsForming(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dropGame bool
+	}{
+		{name: "missing game", dropGame: true},
+		{name: "unknown team"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const last = gamesPath + "page=3&seasonIndex=0&size=100"
+			pages := seasonPages(t, 0)
+			var page struct {
+				Count   int               `json:"count"`
+				Next    json.RawMessage   `json:"next"`
+				Results []json.RawMessage `json:"results"`
+			}
+			if err := json.Unmarshal([]byte(pages[last]), &page); err != nil {
+				t.Fatal(err)
+			}
+			var results []json.RawMessage
+			for _, row := range page.Results {
+				var game apiGame
+				if err := json.Unmarshal(row, &game); err != nil {
+					t.Fatal(err)
+				}
+				if *game.Week > 19 {
+					continue
+				}
+				if game.PK == 41541683 { // Jets at Chiefs in the Divisional Round.
+					if tc.dropGame {
+						continue
+					}
+					row = json.RawMessage(strings.Replace(string(row), `"teamName":"Jets"`, `"teamName":"TBD"`, 1))
+				}
+				results = append(results, row)
+			}
+			wantCount := page.Count - len(page.Results) + len(results)
+			for path, body := range pages {
+				pages[path] = strings.Replace(body, `"count": 285`, fmt.Sprintf(`"count": %d`, wantCount), 1)
+			}
+			page.Count = wantCount
+			page.Results = results
+			body, err := json.Marshal(page)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pages[last] = string(body)
+			client, _ := fixtureClient(t, pages)
+			got, err := client.Season(context.Background(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wildCard := got.GamesFor(schedule.Target{League: "MEGA", Stage: "postseason", WeekIndex: 18}); len(wildCard) != 6 {
+				t.Fatalf("Wild Card has %d games, want 6", len(wildCard))
+			}
+			if divisional := got.GamesFor(schedule.Target{League: "MEGA", Stage: "postseason", WeekIndex: 19}); divisional != nil {
+				t.Fatalf("Divisional Round = %#v, want missing until all four matchups are formed", divisional)
+			}
+		})
+	}
+}
+
 func TestSeasonRejectsIncompleteOrMisdirectedPages(t *testing.T) {
 	const first = gamesPath + "seasonIndex=1&size=100"
 	const last = gamesPath + "page=4&seasonIndex=1&size=100"
@@ -209,6 +271,10 @@ func TestWeekRejectsConflictsAndIncompletePlayoffs(t *testing.T) {
 		{"team conflict", func(body string) string {
 			return strings.Replace(body, `"teamName":"Jets"`, `"teamName":"Packers"`, 1)
 		}},
+		{"missing team", func(body string) string {
+			return strings.Replace(body, `"teamName":"Jets","displayName":"Jets"`, `"teamName":"","displayName":""`, 1)
+		}},
+		{"empty round", func(string) string { return `{"count":0,"next":null,"results":[]}` }},
 		{"partial round", func(body string) string { return strings.Replace(dropGame(body), `"count": 6`, `"count": 5`, 1) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

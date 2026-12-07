@@ -385,12 +385,15 @@ func validateWeek(target schedule.Target, games []schedule.Game) error {
 	return nil
 }
 
+// validateSeason checks the preseason and regular schedule and removes postseason rounds that are still forming.
 func validateSeason(groups map[schedule.Target][]schedule.Game) error {
 	var preseasonGames, regularGames, regularWeeks int
 	preseasonTeams := make(map[string]int)
 	regularTeams := make(map[string]int)
-	postseasonTeams := make(map[string]int)
 	for target, games := range groups {
+		if target.Stage == schedule.StagePostseason {
+			continue
+		}
 		if err := validateWeek(target, games); err != nil {
 			return err
 		}
@@ -402,8 +405,6 @@ func validateSeason(groups map[schedule.Target][]schedule.Game) error {
 			regularGames += len(games)
 			regularWeeks++
 			countTeams(regularTeams, games)
-		case schedule.StagePostseason:
-			countTeams(postseasonTeams, games)
 		}
 	}
 	if preseasonGames == 0 && regularGames == 0 {
@@ -419,11 +420,19 @@ func validateSeason(groups map[schedule.Target][]schedule.Game) error {
 	if len(roster) == 0 {
 		roster = preseasonTeams
 	}
-	for _, teams := range []map[string]int{preseasonTeams, postseasonTeams} {
-		for team := range teams {
-			if roster[team] == 0 {
-				return fmt.Errorf("%w: inconsistent team names between stages", ErrIncomplete)
-			}
+	for team := range preseasonTeams {
+		if roster[team] == 0 {
+			return fmt.Errorf("%w: inconsistent team names between stages", ErrIncomplete)
+		}
+	}
+	for target, games := range groups {
+		if target.Stage != schedule.StagePostseason {
+			continue
+		}
+		if validateWeek(target, games) != nil || slices.ContainsFunc(games, func(game schedule.Game) bool {
+			return roster[game.Away] == 0 || roster[game.Home] == 0
+		}) {
+			delete(groups, target)
 		}
 	}
 	return nil
