@@ -8,9 +8,10 @@ Go-микросервисы для цепочки Discord -> Kafka -> обраб
 
 - `discord-kafka-listener` — читает Discord-канал, пишет ID сообщений в Kafka.
 - `discord-kafka-processor` — разбирает сообщения на week/game события, пингует Discord API для healthcheck.
-- `discord-kafka-week-formatter` — формирует текст недели для Telegram.
+- `schedule-sync` — загружает расписание NeonSportz и подтверждает пары недели.
+- `discord-kafka-week-formatter` — прежний форматтер в профиле `legacy-week`.
 - `discord-kafka-game-image` — генерирует/забирает recap-картинки, кладет в MinIO.
-- `discord-kafka-telegram-week-sender` — отправляет week-текст в Telegram.
+- `discord-kafka-telegram-week-sender` — собирает и отправляет пост после подтверждения расписания.
 - `discord-kafka-telegram-game-sender` — отправляет game-картинки в Telegram.
 - `admin-panel` — статусы и админ-интерфейс (`:8002`). Закрыт HTTP Basic Auth
   через `ADMIN_USER`/`ADMIN_PASSWORD` (см. `.env.example`); пустой `ADMIN_PASSWORD`
@@ -48,27 +49,28 @@ COMPOSE_PROFILES=monitoring docker compose up -d
 ## Data Flow
 
 ```
-Discord Channel
-      │
-      ▼
-discord-kafka-listener ──► KAFKA_INPUT_TOPIC (ID сообщений)
-      │
-      ▼
-discord-kafka-processor ──┬──► KAFKA_WEEK_TOPIC  (JSON: season, week)
-                          └──► KAFKA_GAME_TOPIC   (game_id)
-                                    │
-              ┌─────────────────────┘
-              │
-              ├──► discord-kafka-week-formatter ──► KAFKA_TELEGRAM_WEEK_TOPIC
-              │                                             │
-              │                                             ▼
-              │                              discord-kafka-telegram-week-sender ──► Telegram
-              │
-              └──► discord-kafka-game-image ──► KAFKA_GAME_IMAGE_TOPIC
-                         │  (+ MinIO/Postgres)              │
-                                                            ▼
-                                         discord-kafka-telegram-game-sender ──► Telegram
+Discord → discord-kafka-listener → KAFKA_INPUT_TOPIC → discord-kafka-processor
+  ├─→ KAFKA_WEEK_TOPIC → schedule-sync ← NeonSportz
+  │  ↑                      │
+  │  │                      └─→ KAFKA_SCHEDULE_CONFIRMED_TOPIC
+  │  │                                     │
+  │  └── повторная сверка ── discord-kafka-telegram-week-sender → Telegram
+  └─→ KAFKA_GAME_TOPIC → discord-kafka-game-image → KAFKA_GAME_IMAGE_TOPIC
+                                                           │
+                                Telegram ← discord-kafka-telegram-game-sender
 ```
+
+`schedule-sync` обновляет снимок сезона при запуске и каждые `SCHEDULE_SYNC_INTERVAL`.
+При ошибке сверки сервис повторяет запрос через `SCHEDULE_RETRY_INTERVAL`.
+Загрузка снимка без события недели не запускает публикацию.
+Отправитель берёт имена из `teams` и требует подтверждение не старше `SCHEDULE_CONFIRMATION_MAX_AGE`.
+Если срок истёк, отправитель запрашивает повторную сверку через `KAFKA_WEEK_TOPIC`.
+
+Админ-панель продолжает показывать статусы старых таблиц `week_message_status` и `telegram_week_status`.
+Импорт CSV остаётся доступен.
+Для нового потока проверяйте логи `schedule-sync` и `discord-kafka-telegram-week-sender`.
+Postgres хранит новые запросы в `neon_schedule_requests`, подтверждения в `neon_schedule_outbox` и публикации в `telegram_week_publications`.
+Историю полных снимков хранит `neon_schedule_snapshots`.
 
 ## Release Workflow (v5.0.0+)
 
@@ -113,7 +115,91 @@ TAG=5.0.0 IMAGE_REGISTRY=ghcr.io IMAGE_NAMESPACE=colzphml/mega_games docker comp
 TAG=5.0.0 IMAGE_REGISTRY=ghcr.io IMAGE_NAMESPACE=colzphml/mega_games ./scripts/publish.sh
 ```
 
+### Первый переход на NeonSportz
+
+Выполните эти шаги перед первым запуском релиза с `schedule-sync`.
+Профиль `legacy-week` включает только прежний форматтер.
+Не включайте этот профиль при штатном запуске нового стека.
+Форматтер и `schedule-sync` используют одну группу `KAFKA_WEEK_CONSUMER_GROUP` и делят события недели при одновременном запуске.
+
+1. В каталоге развернутого проекта сохраните `.env`, `docker-compose.yml`, текущий тег образов и резервную копию Postgres.
+   Выполните `docker compose stop discord-kafka-listener` со старым тегом.
+   Сохраните курсор Discord и возможность прочитать пропущенные сообщения при возобновлении.
+   Если listener пропускает историю, сначала согласуйте обработку сообщений за время остановки.
+2. Дождитесь обработки `KAFKA_INPUT_TOPIC` старым процессором.
+   Затем дождитесь обработки `KAFKA_WEEK_TOPIC` старым форматтером и `KAFKA_TELEGRAM_WEEK_TOPIC` старым отправителем.
+   Для каждой группы проверьте `LAG=0` по всем партициям и сохраните `CURRENT-OFFSET` и `LOG-END-OFFSET`.
+   Задайте `WEEK_GROUP` по очереди для `KAFKA_CONSUMER_GROUP`, `KAFKA_WEEK_CONSUMER_GROUP` и `KAFKA_TELEGRAM_WEEK_SENDER_GROUP`.
+
+   ```bash
+   docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+     --bootstrap-server kafka:9092 --describe --group "$WEEK_GROUP"
+   ```
+
+3. Проверьте незавершённые задания в Postgres.
+   Lag показывает принятые Kafka-события, включая задания, которые ещё ждут в Postgres.
+   Повторите проверку lag после завершения заданий. Процессор и форматтер могут записать новые события при обработке очереди.
+
+   ```sql
+   SELECT 'discord' AS queue, status, count(*) FROM discord_message_status
+   WHERE status IN ('new', 'in_progress') GROUP BY status
+   UNION ALL
+   SELECT 'formatter', status, count(*) FROM week_message_status
+   WHERE status IN ('new', 'in_progress') GROUP BY status
+   UNION ALL
+   SELECT 'telegram', status, count(*) FROM telegram_week_status
+   WHERE status IN ('new', 'in_progress') GROUP BY status;
+   ```
+
+4. Просмотрите ошибки на границе во всех трёх таблицах `*_failed` и сверяйте неопределённые отправки с каналом Telegram.
+   Для последней опубликованной недели запишите чат, лигу, сезон, стадию, индекс недели и Telegram `message_id`.
+   Возьмите Telegram ID из ссылки на пост. Столбец `telegram_week_status.message_id` содержит ключ события Kafka.
+   Если неопределённый результат сохранился, отложите переключение до разбора отправки.
+5. Остановите прежний форматтер и прежний отправитель.
+   Оставьте прежние Kafka-топики, offsets и таблицы Postgres на месте.
+   Сохраните `KAFKA_WEEK_CONSUMER_GROUP` и `KAFKA_WEEK_TOPIC` из прежней конфигурации.
+   Проверьте, что у группы есть зафиксированный offset на каждой партиции с историей.
+   Если offset отсутствует, остановите переход и восстановите подтверждённую границу до запуска `schedule-sync`.
+6. Пока listener выключен, проверьте активную неделю в NeonSportz и новые сообщения Discord относительно сохранённого курсора.
+   Если активная неделя уже опубликована прежним путём, дождитесь следующей недели перед запуском нового пути.
+   Если за время остановки накопились объявления о нескольких неделях, сверьте их вручную.
+   Новый отправитель подавляет повторы по своей таблице публикаций, поэтому сверяйте границу с историей канала.
+7. Подготовьте новый Compose и тег GHCR по инструкции ниже.
+   Скачайте образы через `docker compose pull`.
+   Запустите новый `kafka-init` и дождитесь появления `KAFKA_SCHEDULE_CONFIRMED_TOPIC`.
+   Для первого перехода используйте пустой топик подтверждений.
+   Новая группа отправителя читает каждую партицию с начала, если для неё ещё нет сохранённого offset.
+   Запустите только `schedule-sync` и обновлённый `discord-kafka-telegram-week-sender`.
+
+   ```bash
+   docker compose up -d --force-recreate --no-deps kafka-init
+   docker compose wait kafka-init
+   docker compose up -d --no-build schedule-sync discord-kafka-telegram-week-sender
+   ```
+
+8. Проверьте `/health` обоих сервисов и `/ready` у `schedule-sync`.
+   Возобновите listener с сохранённым курсором.
+   После следующего объявления сравните пары с NeonSportz и проверьте один пост в Telegram.
+   Убедитесь, что строка в `telegram_week_publications` имеет статус `sent` и содержит Telegram ID поста.
+
+### Возврат к прежней публикации недели
+
+1. Остановите listener, новый отправитель и `schedule-sync`. Сохраните курсор и текущие offsets.
+2. Сверьте строки `sent` и `sending` из `telegram_week_publications` с постами в Telegram.
+   Статус `sending` после остановки может означать, что Telegram принял пост, а сервис потерял ответ.
+   Зафиксируйте итог сверки и ID найденного поста.
+   Оставьте публикацию остановленной, пока исход спорной попытки неизвестен.
+3. Сверьте необработанные события на `KAFKA_WEEK_TOPIC` и `KAFKA_TELEGRAM_WEEK_TOPIC` с каналом и таблицами Postgres.
+   Проверьте также сохранённые задания со статусами `new` и `in_progress`.
+   Сохраните новые таблицы и топик подтверждений для анализа и последующего запуска.
+   Если в старую цепочку попадут повторные запросы `schedule.recheck` или уже опубликованные недели, отложите возврат до разбора этих записей.
+4. Верните сохранённый Compose, конфигурацию и тег прежнего релиза.
+   Запустите прежний форматтер и прежний отправитель с их группами Kafka и текущими offsets.
+   Проверьте их состояние и возобновите listener с сохранённым курсором.
+
 ### 2) Обновление на Raspberry Pi / обычном сервере
+
+При первом обновлении на релиз с `schedule-sync` следуйте разделу «Первый переход на NeonSportz».
 
 ```bash
 ssh pi '

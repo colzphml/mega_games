@@ -1,0 +1,3 @@
+{"count": 1, "next": null, "previous": null, "results": [
+  {"pk":43547111,"gameId":545784141,"stageIndex":1,"seasonIndex":0,"weekIndex":22,"is_superseded":false,"scheduled_date_time":null,"awayTeam":{"id":6289925,"teamId":776994827,"teamName":"Chiefs","displayName":"Chiefs","nickName":"Chiefs","abbrName":"KC"},"homeTeam":{"id":6289936,"teamId":776994835,"teamName":"Giants","displayName":"Giants","nickName":"G-Men","abbrName":"NYG"}}
+]}

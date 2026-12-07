@@ -78,6 +78,8 @@ jobs:
             dockerfile: discord_kafka_telegram_week_sender/Dockerfile
           - image: discord-kafka-telegram-game-sender
             dockerfile: discord_kafka_telegram_game_sender/Dockerfile
+          - image: schedule-sync
+            dockerfile: schedule_sync/Dockerfile
           - image: admin-panel
             dockerfile: Dockerfile.admin
 

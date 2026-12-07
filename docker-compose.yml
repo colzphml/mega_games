@@ -83,6 +83,7 @@ services:
       # Kafka CLI defaults to -Xmx256M. Bound the heap separately from
       # the container limit, leaving room for JVM native memory.
       KAFKA_HEAP_OPTS: "-Xms32m -Xmx128m"
+      KAFKA_SCHEDULE_CONFIRMED_TOPIC: ${KAFKA_SCHEDULE_CONFIRMED_TOPIC:-schedule-confirmed}
     env_file:
       - .env
     # A topic-init run uses ~100 MiB on arm64; 64m forces it into swap
@@ -94,7 +95,7 @@ services:
       - -c
       - |
         set -eu
-        for topic in "$$KAFKA_INPUT_TOPIC" "$$KAFKA_WEEK_TOPIC" "$$KAFKA_GAME_TOPIC" "$$KAFKA_TELEGRAM_WEEK_TOPIC" "$$KAFKA_GAME_IMAGE_TOPIC"; do
+        for topic in "$$KAFKA_INPUT_TOPIC" "$$KAFKA_WEEK_TOPIC" "$$KAFKA_SCHEDULE_CONFIRMED_TOPIC" "$$KAFKA_GAME_TOPIC" "$$KAFKA_TELEGRAM_WEEK_TOPIC" "$$KAFKA_GAME_IMAGE_TOPIC"; do
           if [ -z "$$topic" ]; then
             echo "empty topic name in configuration" >&2
             exit 1
@@ -227,7 +228,40 @@ services:
     networks:
       - megagames-net
 
+  schedule-sync:
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:-colzphml/mega_games}/schedule-sync:${TAG:?TAG is required, e.g. TAG=5.0.0}
+    build:
+      context: .
+      dockerfile: schedule_sync/Dockerfile
+      args:
+        TZ: ${TZ}
+    platform: ${TARGET_PLATFORM}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: ${TZ}
+      KAFKA_SCHEDULE_CONFIRMED_TOPIC: ${KAFKA_SCHEDULE_CONFIRMED_TOPIC:-schedule-confirmed}
+    mem_limit: 64m
+    logging: *default-logging
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    labels:
+      - autoheal=true
+    networks:
+      - megagames-net
+
   discord-kafka-week-formatter:
+    profiles: [legacy-week]
     image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_NAMESPACE:-colzphml/mega_games}/discord-kafka-week-formatter:${TAG:?TAG is required, e.g. TAG=5.0.0}
     build:
       context: .
@@ -304,6 +338,7 @@ services:
       - .env
     environment:
       TZ: ${TZ}
+      KAFKA_SCHEDULE_CONFIRMED_TOPIC: ${KAFKA_SCHEDULE_CONFIRMED_TOPIC:-schedule-confirmed}
     mem_limit: 64m
     logging: *default-logging
     depends_on:

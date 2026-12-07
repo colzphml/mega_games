@@ -29,6 +29,7 @@ jobs:
             discord-kafka-telegram-game-sender
             discord-kafka-telegram-week-sender
             discord-kafka-week-formatter
+            schedule-sync
           )
 
           delete_count=0

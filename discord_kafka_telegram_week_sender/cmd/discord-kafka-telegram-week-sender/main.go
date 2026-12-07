@@ -63,6 +63,11 @@ func main() {
 	if err := storeClient.EnsureSchema(ctx); err != nil {
 		log.Fatal().Err(err).Msg("failed to ensure postgres schema")
 	}
+	if cfg.KafkaRecheckTopic != "" {
+		if err := storeClient.EnsurePublicationSchema(ctx); err != nil {
+			log.Fatal().Err(err).Msg("failed to ensure week publication schema")
+		}
+	}
 
 	telegramClient, err := telegram.New(cfg.TelegramToken, cfg.TelegramChatID, log)
 	if err != nil {
@@ -77,6 +82,7 @@ func main() {
 		MaxBytes:       10e6,
 		MaxWait:        cfg.KafkaReadTimeout,
 		CommitInterval: 0,
+		StartOffset:    cfg.KafkaStartOffset,
 	})
 	defer reader.Close()
 
@@ -100,9 +106,25 @@ func main() {
 		_ = healthSrv.Shutdown(shutdownCtx)
 	}()
 
-	proc := processor.New(cfg, storeClient, reader, telegramClient, log)
 	log.Info().Str("topic", cfg.KafkaTopic).Str("group", cfg.KafkaConsumerGroup).Msg("week sender consumer started")
-	if err := proc.Run(ctx); err != nil {
+	if err := runProcessor(ctx, cfg, storeClient, reader, telegramClient, log); err != nil {
 		log.Fatal().Err(err).Msg("processor stopped with error")
 	}
+}
+
+func runProcessor(ctx context.Context, cfg config.Config, pg *store.Store, reader *kafkago.Reader, client *telegram.Client, log zerolog.Logger) error {
+	if cfg.KafkaRecheckTopic == "" {
+		return processor.New(cfg, pg, reader, client, log).Run(ctx)
+	}
+	writer := &kafkago.Writer{
+		Addr:         kafkago.TCP(cfg.KafkaBrokers...),
+		Topic:        cfg.KafkaRecheckTopic,
+		Balancer:     &kafkago.Hash{},
+		RequiredAcks: kafkago.RequireAll,
+		MaxAttempts:  1,
+		BatchTimeout: 10 * time.Millisecond,
+		WriteTimeout: 10 * time.Second,
+	}
+	defer writer.Close()
+	return processor.NewConfirmed(cfg, pg, reader, writer, client, log).Run(ctx)
 }

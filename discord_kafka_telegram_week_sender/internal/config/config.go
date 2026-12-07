@@ -6,9 +6,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	kafka "github.com/segmentio/kafka-go"
 )
 
 const (
+	defaultConfirmedGroup      = "discord-kafka-telegram-week-sender-confirmed"
+	defaultConfirmationMaxAge  = 5 * time.Minute
+	defaultAnnounceDeadline    = 40 * time.Hour
 	defaultKafkaConsumerGroup  = "discord-kafka-telegram-week-sender"
 	defaultKafkaClientID       = "discord-kafka-telegram-week-sender"
 	defaultKafkaReadTimeout    = 10 * time.Second
@@ -29,6 +34,10 @@ type Config struct {
 	KafkaConsumerGroup string
 	KafkaClientID      string
 	KafkaReadTimeout   time.Duration
+	KafkaRecheckTopic  string
+	KafkaStartOffset   int64
+	ConfirmationMaxAge time.Duration
+	AnnounceDeadline   time.Duration
 
 	PostgresHost        string
 	PostgresPort        int
@@ -61,10 +70,9 @@ func Load() (Config, error) {
 	if len(cfg.KafkaBrokers) == 0 {
 		return Config{}, fmt.Errorf("KAFKA_BROKERS must contain at least one broker")
 	}
-	if cfg.KafkaTopic, err = requiredEnv("KAFKA_TELEGRAM_WEEK_TOPIC"); err != nil {
+	if err := cfg.loadTopics(); err != nil {
 		return Config{}, err
 	}
-	cfg.KafkaConsumerGroup = optionalEnv("KAFKA_TELEGRAM_WEEK_SENDER_GROUP", defaultKafkaConsumerGroup)
 	cfg.KafkaClientID = optionalEnv("KAFKA_TELEGRAM_WEEK_SENDER_CLIENT_ID", defaultKafkaClientID)
 	if cfg.KafkaReadTimeout, err = durationEnv("KAFKA_READ_TIMEOUT", defaultKafkaReadTimeout); err != nil {
 		return Config{}, err
@@ -112,7 +120,37 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	if cfg.KafkaRecheckTopic != "" && cfg.ProcessRetryInterval <= 0 {
+		return Config{}, fmt.Errorf("PROCESS_RETRY_INTERVAL must be positive for confirmed schedules")
+	}
 	return cfg, nil
+}
+
+func (c *Config) loadTopics() error {
+	var err error
+	c.KafkaTopic = optionalEnv("KAFKA_SCHEDULE_CONFIRMED_TOPIC", "")
+	if c.KafkaTopic == "" {
+		c.KafkaConsumerGroup = optionalEnv("KAFKA_TELEGRAM_WEEK_SENDER_GROUP", defaultKafkaConsumerGroup)
+		c.KafkaTopic, err = requiredEnv("KAFKA_TELEGRAM_WEEK_TOPIC")
+		return err
+	}
+
+	c.KafkaConsumerGroup = optionalEnv("KAFKA_SCHEDULE_CONFIRMED_GROUP", defaultConfirmedGroup)
+	c.KafkaStartOffset = kafka.FirstOffset
+	if c.KafkaRecheckTopic, err = requiredEnv("KAFKA_WEEK_TOPIC"); err != nil {
+		return err
+	}
+	if c.KafkaRecheckTopic == c.KafkaTopic {
+		return fmt.Errorf("KAFKA_WEEK_TOPIC and KAFKA_SCHEDULE_CONFIRMED_TOPIC must differ")
+	}
+	if c.ConfirmationMaxAge, err = durationEnv("SCHEDULE_CONFIRMATION_MAX_AGE", defaultConfirmationMaxAge); err != nil {
+		return err
+	}
+	if c.ConfirmationMaxAge <= 0 {
+		return fmt.Errorf("SCHEDULE_CONFIRMATION_MAX_AGE must be positive")
+	}
+	c.AnnounceDeadline, err = durationEnv("WEEK_ANNOUNCE_DEADLINE", defaultAnnounceDeadline)
+	return err
 }
 
 func (c Config) PostgresDSN() string {
